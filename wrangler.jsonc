@@ -2,5 +2,15 @@
   "name": "paypromise-python",
   "main": "src/entry.py",
   "compatibility_date": "2026-03-01",
-  "compatibility_flags": ["python_workers"]
+  "compatibility_flags": ["python_workers"],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "paypromise-db",
+      "database_id": "51535190-1d3d-49ca-baae-e631dcc7b19e"
+    }
+  ]
 }

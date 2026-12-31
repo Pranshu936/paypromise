@@ -34,32 +34,61 @@ class D1Database:
         return self.convert(await self.statement(sql, args).run())
 
     async def batch(self, statements):
-        from pyodide.ffi import to_js
+        # The Workers RPC bridge unwraps its D1PreparedStatement wrappers when
+        # converting a Python list. Keep the wrappers alive until batch() has
+        # received them; converting the list through pyodide.to_js or a manual
+        # JS Array destroys the borrowed statement proxies too early.
         prepared = [self.statement(sql, args) for sql, args in statements]
-        return self.convert(await self.binding.batch(to_js(prepared)))
+        return self.convert(await self.binding.batch(prepared))
 
 
 class InvoiceStore:
-    def __init__(self, db):
+    def __init__(self, db, account_id=None):
         self.db = db
+        self.account_id = account_id
+
+    def _scope(self, alias=''):
+        if self.account_id is None:
+            return '', ()
+        prefix = (alias + '.') if alias else ''
+        return f' AND {prefix}account_id = ?', (self.account_id,)
+
+    def _owned(self, table, columns, values):
+        if self.account_id is None:
+            return f'INSERT INTO {table} ({columns}) VALUES ({",".join("?" for _ in values)})', tuple(values)
+        return f'INSERT INTO {table} ({columns},account_id) VALUES ({",".join("?" for _ in values)},?)', tuple(values) + (self.account_id,)
 
     def event(self, invoice_id, actor, note, now):
-        return ('INSERT INTO events (id,invoice_id,actor,note,created_at) VALUES (?,?,?,?,?)',
-                (new_id(), invoice_id, actor, note, stamp(now)))
+        return self._owned('events', 'id,invoice_id,actor,note,created_at',
+                           (new_id(), invoice_id, actor, note, stamp(now)))
 
     async def get(self, invoice_id):
-        rows = await self.db.all('SELECT * FROM invoices WHERE id = ?', (invoice_id,))
+        scope, scope_args = self._scope('i')
+        rows = await self.db.all('SELECT i.* FROM invoices i WHERE i.id = ?' + scope, (invoice_id,) + scope_args)
         if not rows:
             raise ValueError('Invoice not found. Check the invoice ID.')
         invoice = dict(rows[0])
         invoice['paused'] = bool(invoice['paused'])
-        invoice['followups'] = await self.db.all('SELECT * FROM followups WHERE invoice_id = ? ORDER BY offset_days,id', (invoice_id,))
-        invoice['events'] = await self.db.all('SELECT actor,note,created_at FROM events WHERE invoice_id = ? ORDER BY created_at,id', (invoice_id,))
+        fscope, fargs = self._scope('f')
+        escope, eargs = self._scope('e')
+        invoice['followups'] = await self.db.all('SELECT f.* FROM followups f WHERE f.invoice_id = ?' + fscope + ' ORDER BY offset_days,id', (invoice_id,) + fargs)
+        invoice['events'] = await self.db.all('SELECT e.actor,e.note,e.created_at FROM events e WHERE e.invoice_id = ?' + escope + ' ORDER BY created_at,id', (invoice_id,) + eargs)
+        return invoice
+
+    async def get_public(self, invoice_id):
+        """Read only fields needed by the public page, without timeline queries."""
+        scope, scope_args = self._scope('i')
+        rows = await self.db.all('SELECT i.* FROM invoices i WHERE i.id = ?' + scope, (invoice_id,) + scope_args)
+        if not rows:
+            raise ValueError('Invoice not found. Check the invoice ID.')
+        invoice = dict(rows[0])
+        invoice['paused'] = bool(invoice['paused'])
         return invoice
 
     async def list(self, now=None):
         now = now or utc_now()
-        rows = await self.db.all('SELECT id FROM invoices ORDER BY created_at DESC')
+        scope, scope_args = self._scope('i')
+        rows = await self.db.all('SELECT i.id FROM invoices i WHERE 1=1' + scope + ' ORDER BY created_at DESC', scope_args)
         result = []
         for row in rows:
             invoice = await self.get(row['id'])
@@ -76,10 +105,9 @@ class InvoiceStore:
             if type(offset) is not int or abs(offset) > 365 or not str(step.get('subject', '')).strip() or not str(step.get('body', '')).strip():
                 raise ValueError('Each reminder needs a day offset, subject and body.')
 
-    @staticmethod
-    def step_insert(invoice_id, step):
-        return ('INSERT INTO followups (id,invoice_id,offset_days,subject,body,state) VALUES (?,?,?,?,?,?)',
-                (new_id(), invoice_id, step['offset_days'], step['subject'], step['body'], 'pending'))
+    def step_insert(self, invoice_id, step):
+        return self._owned('followups', 'id,invoice_id,offset_days,subject,body,state',
+                           (new_id(), invoice_id, step['offset_days'], step['subject'], step['body'], 'pending'))
 
     async def create(self, data, now=None):
         now = now or utc_now()
@@ -93,12 +121,13 @@ class InvoiceStore:
         amount = parse_rupees(data.get('amount'))
         invoice_id = new_id()
         number = str(data.get('number') or f'PP-{invoice_id[:8].upper()}').strip()
-        existing = await self.db.all('SELECT id FROM invoices WHERE client_name = ? COLLATE NOCASE AND number = ? COLLATE NOCASE', (name, number))
+        scope, scope_args = self._scope('i')
+        existing = await self.db.all('SELECT i.id FROM invoices i WHERE i.client_name = ? COLLATE NOCASE AND i.number = ? COLLATE NOCASE' + scope, (name, number) + scope_args)
         if existing:
             raise DuplicateInvoice(existing[0]['id'])
         steps = data.get('followups') or default_followups()
         self.validate_steps(steps)
-        statements = [('INSERT INTO invoices (id,number,client_name,client_email,client_phone,amount_paise,description,issue_date,due_date,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        statements = [self._owned('invoices', 'id,number,client_name,client_email,client_phone,amount_paise,description,issue_date,due_date,status,created_at',
                        (invoice_id, number, name, data.get('client_email', ''), data.get('client_phone', ''), amount,
                         data.get('description', ''), issue.isoformat(), due.isoformat(), 'draft', stamp(now))),
                       *(self.step_insert(invoice_id, step) for step in steps), self.event(invoice_id, 'system', 'Draft created', now)]
@@ -112,9 +141,9 @@ class InvoiceStore:
         if invoice['status'] in ('paid', 'cancelled') or any(s['state'] == 'sending' for s in invoice['followups']):
             raise ValueError('Closed invoices or reminders being sent cannot be edited.')
         await self.db.batch([
-            ("DELETE FROM followups WHERE invoice_id = ? AND state IN ('pending','skipped','failed')", (invoice_id,)),
+            ("DELETE FROM followups WHERE invoice_id = ? AND state IN ('pending','skipped','failed')" + (' AND account_id = ?' if self.account_id else ''), (invoice_id,) + ((self.account_id,) if self.account_id else ())),
             *(self.step_insert(invoice_id, step) for step in steps),
-            ("UPDATE invoices SET status = 'draft', paused = 0, promised_date = NULL WHERE id = ?", (invoice_id,)),
+            ("UPDATE invoices SET status = 'draft', paused = 0, promised_date = NULL WHERE id = ?" + (' AND account_id = ?' if self.account_id else ''), (invoice_id,) + ((self.account_id,) if self.account_id else ())),
             self.event(invoice_id, 'system', 'Follow-ups replaced for review', now)])
 
     async def save_details(self, invoice_id, data, now=None):
@@ -126,9 +155,9 @@ class InvoiceStore:
         if not data.get('number', '').strip() or not data.get('client_name', '').strip() or issue > due:
             raise ValueError('Enter an invoice number, client name and valid dates.')
         amount = parse_rupees(data.get('amount'))
-        await self.db.batch([("UPDATE invoices SET number = ?, client_name = ?, client_email = ?, client_phone = ?, amount_paise = ?, description = ?, issue_date = ?, due_date = ?, status = 'draft', paused = 0, promised_date = NULL WHERE id = ?",
+        await self.db.batch([("UPDATE invoices SET number = ?, client_name = ?, client_email = ?, client_phone = ?, amount_paise = ?, description = ?, issue_date = ?, due_date = ?, status = 'draft', paused = 0, promised_date = NULL WHERE id = ?" + (' AND account_id = ?' if self.account_id else ''),
                              (data['number'], data['client_name'], data.get('client_email', ''), data.get('client_phone', ''), amount,
-                              data.get('description', ''), issue.isoformat(), due.isoformat(), invoice_id)),
+                              data.get('description', ''), issue.isoformat(), due.isoformat(), invoice_id) + ((self.account_id,) if self.account_id else ())),
                              self.event(invoice_id, 'owner', 'Invoice edited for review', now)])
 
     async def start(self, invoice_id, now=None):
@@ -136,8 +165,8 @@ class InvoiceStore:
         invoice = await self.get(invoice_id)
         start_invoice(invoice, now)
         await self.db.batch([
-            ("UPDATE invoices SET status = 'active', paused = 0 WHERE id = ? AND status = 'draft'", (invoice_id,)),
-            *(("UPDATE followups SET state = ?, scheduled_at = ? WHERE id = ? AND state = 'pending'", (s['state'], s.get('scheduled_at'), s['id']))
+            ("UPDATE invoices SET status = 'active', paused = 0 WHERE id = ? AND status = 'draft'" + (' AND account_id = ?' if self.account_id else ''), (invoice_id,) + ((self.account_id,) if self.account_id else ())),
+            *(("UPDATE followups SET state = ?, scheduled_at = ? WHERE id = ? AND state = 'pending'" + (' AND account_id = ?' if self.account_id else ''), (s['state'], s.get('scheduled_at'), s['id']) + ((self.account_id,) if self.account_id else ()))
               for s in invoice['followups'] if s['state'] in ('pending', 'skipped')),
             self.event(invoice_id, 'owner', 'Started reminders', now)])
 
@@ -145,10 +174,12 @@ class InvoiceStore:
         now = now or utc_now()
         invoice = await self.get(invoice_id)
         owner_action(invoice, action, now)
-        statements = [('UPDATE invoices SET status = ?, paused = ?, promised_date = ? WHERE id = ?',
+        statements = [('UPDATE invoices SET status = ?, paused = ?, promised_date = ? WHERE id = ?' + (' AND account_id = ?' if self.account_id else ''),
                        (invoice['status'], int(invoice['paused']), invoice.get('promised_date'), invoice_id))]
+        if self.account_id:
+            statements[0] = (statements[0][0], statements[0][1] + (self.account_id,))
         if action in ('paid', 'cancel'):
-            statements.append(("UPDATE followups SET state = 'skipped' WHERE invoice_id = ? AND state = 'pending'", (invoice_id,)))
+            statements.append(("UPDATE followups SET state = 'skipped' WHERE invoice_id = ? AND state = 'pending'" + (' AND account_id = ?' if self.account_id else ''), (invoice_id,) + ((self.account_id,) if self.account_id else ())))
         statements.append(self.event(invoice_id, 'owner', note or 'Owner: ' + action, now))
         await self.db.batch(statements)
 
@@ -156,6 +187,20 @@ class InvoiceStore:
         now = now or utc_now()
         invoice = await self.get(invoice_id)
         client_reply(invoice, kind, note, now)
-        await self.db.batch([('UPDATE invoices SET status = ?, promised_date = ? WHERE id = ?',
-                              (invoice['status'], invoice.get('promised_date'), invoice_id)),
-                             self.event(invoice_id, 'client', invoice['events'][-1]['note'], now)])
+        owner = self if self.account_id else InvoiceStore(self.db, invoice.get('account_id'))
+        args = (invoice['status'], invoice.get('promised_date'), invoice_id) + ((owner.account_id,) if owner.account_id else ())
+        await self.db.batch([('UPDATE invoices SET status = ?, promised_date = ? WHERE id = ?' + (' AND account_id = ?' if owner.account_id else ''), args),
+                             owner.event(invoice_id, 'client', invoice['events'][-1]['note'], now)])
+
+    async def stop_reminders(self, invoice_id, now=None):
+        """Stop future reminders from a public client link."""
+        now = now or utc_now()
+        invoice = await self.get_public(invoice_id)
+        if invoice['status'] in ('draft', 'paid', 'cancelled'):
+            raise ValueError('This invoice is not accepting reminder changes.')
+        owner = self if self.account_id else InvoiceStore(self.db, invoice.get('account_id'))
+        args = (invoice_id,) + ((owner.account_id,) if owner.account_id else ())
+        await self.db.batch([
+            ('UPDATE invoices SET paused = 1 WHERE id = ?' + (' AND account_id = ?' if owner.account_id else ''), args),
+            owner.event(invoice_id, 'client', 'Client stopped reminders', now),
+        ])

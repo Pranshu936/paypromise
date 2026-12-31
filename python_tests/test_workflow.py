@@ -13,6 +13,10 @@ from store import InvoiceStore, DuplicateInvoice
 from scheduler import process_due
 from tool_logic import call_tool
 from dashboard import dashboard_page, invoice_page, dashboard_action
+from security import BootstrapAlreadyComplete, create_account, login, rotate_mcp_secret, verify_secret
+from bootstrap import bootstrap_owner
+from mcp import handle_rpc
+from public import invoice_page as public_invoice_page, upi_uri
 
 
 class SQLiteDatabase:
@@ -104,14 +108,21 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.store.reply(self.invoice['id'], 'dispute', 'Please check the amount', self.now)
         replies = await call_tool(self.store, 'get_replies', {}, self.now)
         self.assertIn('Please check', replies[0]['untrusted_client_text'])
+        owner_page = await invoice_page(self.store, self.invoice['id'])
+        self.assertIn('Client updates', owner_page)
+        self.assertIn('Please check the amount', owner_page)
         await call_tool(self.store, 'mark_paid', dict(invoice_id=self.invoice['id']), self.now)
         self.assertEqual((await self.store.get(self.invoice['id']))['status'], 'paid')
 
     async def test_dashboard_and_edit(self):
         page = await dashboard_page(self.store, now=self.now)
         self.assertIn('PP-1', page)
+        self.assertIn('metric-grid', page)
+        self.assertIn('status-draft', page)
         editor = await invoice_page(self.store, self.invoice['id'])
         self.assertIn('Save messages for review', editor)
+        self.assertIn('Invoice information', editor)
+        self.assertIn('Owner actions', editor)
         await dashboard_action(self.store, self.invoice['id'], 'edit', dict(number='PP-1', client_name='Asha',
             client_email='client@studio.test', client_phone='', amount='200', description='Design',
             issue_date='2026-12-01', due_date='2026-12-31'))
@@ -134,6 +145,185 @@ class SchedulingTests(unittest.TestCase):
         client_reply(invoice, 'promise', '2027-01-02', now)
         self.assertFalse(resume_expired_promise(invoice, now + timedelta(days=2)))
         self.assertTrue(resume_expired_promise(invoice, now + timedelta(days=3)))
+
+
+class PublicPaymentTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = SQLiteDatabase()
+        self.store = InvoiceStore(self.db)
+        now = datetime(2026, 12, 31, 6, tzinfo=timezone.utc)
+        self.invoice = await self.store.create(dict(client_name='Asha', amount='123.45',
+            due_date='2026-12-31', number='PP-PUBLIC'), now)
+        await self.store.start(self.invoice['id'], now)
+        self.invoice = await self.store.get(self.invoice['id'])
+        self.settings = dict(business_name='Studio & Co', upi_id='studio@upi')
+
+    async def asyncTearDown(self):
+        self.db.conn.close()
+
+    async def test_public_page_has_payment_qr_and_reply_forms(self):
+        uri = upi_uri(self.invoice, self.settings)
+        self.assertIn('upi://pay?', uri)
+        self.assertIn('pa=studio%40upi', uri)
+        page = public_invoice_page(self.invoice, self.settings)
+        self.assertIn('quickchart.io/qr', page)
+        self.assertIn('payment-layout', page)
+        self.assertIn('Payment request', page)
+        self.assertIn('/reply', page)
+        self.assertIn('Stop future reminders', page)
+
+    async def test_client_reply_and_stop_are_recorded(self):
+        await self.store.reply(self.invoice['id'], 'dispute', 'The amount needs checking')
+        updated = await self.store.get(self.invoice['id'])
+        self.assertEqual(updated['status'], 'disputed')
+        self.assertTrue(any(event['actor'] == 'client' for event in updated['events']))
+        await self.store.stop_reminders(self.invoice['id'])
+        self.assertTrue((await self.store.get(self.invoice['id']))['paused'])
+
+
+class SecurityIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript((ROOT / 'migrations/0001_business.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0002_security.sql').read_text())
+        self.a_id, self.a_mcp = await create_account(self.db_adapter, 'a@example.test', 'a-very-long-password')
+        self.b_id, self.b_mcp = await create_account(self.db_adapter, 'b@example.test', 'b-very-long-password')
+        self.a = InvoiceStore(self.db_adapter, self.a_id)
+        self.b = InvoiceStore(self.db_adapter, self.b_id)
+        now = datetime(2026, 12, 31, 6, tzinfo=timezone.utc)
+        self.invoice = await self.a.create(dict(client_name='Asha', amount='10', due_date='2026-12-31', number='A-1'), now)
+
+    @property
+    def db_adapter(self):
+        parent = self
+
+        class Adapter:
+            async def all(_, sql, args=()):
+                return [dict(row) for row in parent.db.execute(sql, args).fetchall()]
+
+            async def run(_, sql, args=()):
+                with parent.db:
+                    cursor = parent.db.execute(sql, args)
+                return {'meta': {'changes': cursor.rowcount}}
+
+            async def batch(_, statements):
+                with parent.db:
+                    for sql, args in statements:
+                        parent.db.execute(sql, args)
+
+        return Adapter()
+
+    async def asyncTearDown(self):
+        self.db.close()
+
+    async def test_each_account_only_sees_its_own_rows_and_token_is_hashed(self):
+        self.assertEqual(await self.b.list(), [])
+        with self.assertRaises(ValueError):
+            await self.b.get(self.invoice['id'])
+        stored_hashes = [row['mcp_token_hash'] for row in self.db.execute('SELECT mcp_token_hash FROM accounts')]
+        self.assertNotIn(self.a_mcp, stored_hashes)
+        session, csrf, account_id = await login(self.db_adapter, 'a@example.test', 'a-very-long-password')
+        self.assertEqual(account_id, self.a_id)
+        self.assertTrue(session and csrf)
+        self.assertTrue(verify_secret(self.a_mcp, (await self.db_adapter.all('SELECT mcp_token_hash FROM accounts WHERE id = ?', (self.a_id,)))[0]['mcp_token_hash']))
+
+    async def test_other_account_cannot_change_invoice(self):
+        with self.assertRaises(ValueError):
+            await self.b.action(self.invoice['id'], 'paid')
+        self.assertEqual((await self.a.get(self.invoice['id']))['status'], 'draft')
+
+    async def test_public_reply_is_visible_to_the_owning_account(self):
+        public_store = InvoiceStore(self.db_adapter)
+        await self.a.start(self.invoice['id'])
+        await public_store.reply(self.invoice['id'], 'dispute', 'Public client update')
+        owner_invoice = await self.a.get(self.invoice['id'])
+        self.assertTrue(any('Public client update' in event['note'] for event in owner_invoice['events']))
+
+
+class MCPTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = SQLiteDatabase()
+        self.store = InvoiceStore(self.db)
+
+    async def asyncTearDown(self):
+        self.db.conn.close()
+
+    async def test_initialize_and_tools_list(self):
+        initialized = await handle_rpc(self.store, {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
+        self.assertEqual(initialized['result']['protocolVersion'], '2025-03-26')
+        listed = await handle_rpc(self.store, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
+        self.assertEqual({tool['name'] for tool in listed['result']['tools']},
+                         {'create_invoice', 'list_invoices', 'get_replies', 'update_followups', 'mark_paid'})
+
+    async def test_tools_call_returns_mcp_content(self):
+        response = await handle_rpc(self.store, {
+            'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+            'params': {'name': 'list_invoices', 'arguments': {}},
+        })
+        self.assertEqual(response['result']['content'][0]['type'], 'text')
+        self.assertEqual(response['result']['isError'], False)
+
+    async def test_notifications_have_no_response(self):
+        response = await handle_rpc(self.store, {'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        self.assertIsNone(response)
+
+
+class BootstrapTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript((ROOT / 'migrations/0001_business.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0002_security.sql').read_text())
+
+    async def asyncTearDown(self):
+        self.db.close()
+
+    class Adapter:
+        def __init__(self, parent):
+            self.parent = parent
+
+        async def all(self, sql, args=()):
+            return [dict(row) for row in self.parent.db.execute(sql, args).fetchall()]
+
+        async def run(self, sql, args=()):
+            with self.parent.db:
+                cursor = self.parent.db.execute(sql, args)
+            return {'meta': {'changes': cursor.rowcount}}
+
+    async def test_bootstrap_creates_once_and_only_stores_hash(self):
+        db = self.Adapter(self)
+        secret = (await bootstrap_owner(db, 'owner@example.test', 'a-very-long-password'))[1]
+        row = self.db.execute('SELECT password_hash, mcp_token_hash FROM accounts').fetchone()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+        self.assertNotIn(secret, tuple(row))
+        self.assertTrue(verify_secret(secret, row['mcp_token_hash']))
+
+        with self.assertRaises(BootstrapAlreadyComplete):
+            await bootstrap_owner(db, 'second@example.test', 'another-long-password')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+
+    async def test_concurrent_bootstrap_has_one_winner(self):
+        db = self.Adapter(self)
+        results = await asyncio.gather(
+            bootstrap_owner(db, 'first@example.test', 'first-long-password'),
+            bootstrap_owner(db, 'second@example.test', 'second-long-password'),
+            return_exceptions=True,
+        )
+        self.assertEqual(sum(isinstance(result, tuple) for result in results), 1)
+        self.assertEqual(sum(isinstance(result, BootstrapAlreadyComplete) for result in results), 1)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+
+    async def test_secret_rotation_requires_password_and_invalidates_old_secret(self):
+        db = self.Adapter(self)
+        old_secret = (await bootstrap_owner(db, 'owner@example.test', 'a-very-long-password'))[1]
+        new_secret = await rotate_mcp_secret(db, 'owner@example.test', 'a-very-long-password')
+        row = self.db.execute('SELECT mcp_token_hash FROM accounts').fetchone()
+        self.assertNotEqual(old_secret, new_secret)
+        self.assertFalse(verify_secret(old_secret, row['mcp_token_hash']))
+        self.assertTrue(verify_secret(new_secret, row['mcp_token_hash']))
+        with self.assertRaises(PermissionError):
+            await rotate_mcp_secret(db, 'owner@example.test', 'wrong-password')
 
 
 if __name__ == '__main__':
