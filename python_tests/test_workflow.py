@@ -108,14 +108,21 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.store.reply(self.invoice['id'], 'dispute', 'Please check the amount', self.now)
         replies = await call_tool(self.store, 'get_replies', {}, self.now)
         self.assertIn('Please check', replies[0]['untrusted_client_text'])
+        owner_page = await invoice_page(self.store, self.invoice['id'])
+        self.assertIn('Client updates', owner_page)
+        self.assertIn('Please check the amount', owner_page)
         await call_tool(self.store, 'mark_paid', dict(invoice_id=self.invoice['id']), self.now)
         self.assertEqual((await self.store.get(self.invoice['id']))['status'], 'paid')
 
     async def test_dashboard_and_edit(self):
         page = await dashboard_page(self.store, now=self.now)
         self.assertIn('PP-1', page)
+        self.assertIn('metric-grid', page)
+        self.assertIn('status-draft', page)
         editor = await invoice_page(self.store, self.invoice['id'])
         self.assertIn('Save messages for review', editor)
+        self.assertIn('Invoice information', editor)
+        self.assertIn('Owner actions', editor)
         await dashboard_action(self.store, self.invoice['id'], 'edit', dict(number='PP-1', client_name='Asha',
             client_email='client@studio.test', client_phone='', amount='200', description='Design',
             issue_date='2026-12-01', due_date='2026-12-31'))
@@ -160,6 +167,8 @@ class PublicPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('pa=studio%40upi', uri)
         page = public_invoice_page(self.invoice, self.settings)
         self.assertIn('quickchart.io/qr', page)
+        self.assertIn('payment-layout', page)
+        self.assertIn('Payment request', page)
         self.assertIn('/reply', page)
         self.assertIn('Stop future reminders', page)
 
@@ -223,6 +232,13 @@ class SecurityIsolationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.b.action(self.invoice['id'], 'paid')
         self.assertEqual((await self.a.get(self.invoice['id']))['status'], 'draft')
+
+    async def test_public_reply_is_visible_to_the_owning_account(self):
+        public_store = InvoiceStore(self.db_adapter)
+        await self.a.start(self.invoice['id'])
+        await public_store.reply(self.invoice['id'], 'dispute', 'Public client update')
+        owner_invoice = await self.a.get(self.invoice['id'])
+        self.assertTrue(any('Public client update' in event['note'] for event in owner_invoice['events']))
 
 
 class MCPTests(unittest.IsolatedAsyncioTestCase):

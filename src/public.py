@@ -2,7 +2,11 @@
 from html import escape
 from urllib.parse import quote
 
+from dashboard import STYLE
 from domain import format_money
+
+
+PUBLIC_STYLE = '''.public-shell{width:min(920px,calc(100% - 32px));margin:0 auto;padding:38px 0 60px}.public-brand{margin-bottom:40px}.public-brand .brand-mark{display:inline-grid;margin-right:10px;vertical-align:middle}.public-brand strong{vertical-align:middle;font-size:16px}.public-invoice-card{padding:32px}.public-invoice-title{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.public-invoice-title h1{margin:0;font-size:34px;letter-spacing:-.05em}.public-invoice-meta{display:flex;flex-wrap:wrap;gap:18px;margin-top:12px;color:var(--muted);font-size:13px}.public-invoice-meta strong{display:block;color:var(--ink);font-size:15px}.payment-layout{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(250px,.9fr);gap:20px;margin-top:24px}.payment-box,.reply-box{border:1px solid var(--line);border-radius:14px;padding:22px;background:#fff}.payment-box{background:linear-gradient(145deg,#f1fbf9,#fff)}.payment-box h2,.reply-box h2{margin:0;font-size:27px;letter-spacing:-.04em}.payment-box p{color:var(--muted)}.qr-frame{display:flex;align-items:center;justify-content:center;width:240px;height:240px;margin:18px auto 14px;border:10px solid #fff;border-radius:15px;background:#fff;box-shadow:0 8px 24px rgba(15,60,65,.12)}.qr-frame img{display:block;width:100%;height:100%;border-radius:7px}.upi-code{overflow-wrap:anywhere;margin:0;color:var(--muted);font-size:11px}.reply-box form{padding:18px 0;border-top:1px solid #edf1f2}.reply-box form:first-of-type{border-top:0;padding-top:8px}.stop-form{margin-top:16px}.success-message{margin:18px 0 0;padding:11px 13px;border:1px solid #bde3d8;border-radius:9px;background:var(--brand-soft);color:var(--brand-dark);font-size:13px}@media (max-width:760px){.public-shell{width:min(100% - 22px,920px);padding-top:24px}.public-invoice-card{padding:20px}.public-invoice-title{display:block}.public-invoice-title h1{font-size:29px}.public-invoice-title .status{margin-top:13px}.payment-layout{grid-template-columns:1fr}.reply-box{margin-top:0}}'''
 
 
 def upi_uri(invoice, settings):
@@ -33,41 +37,47 @@ def invoice_page(invoice, settings, message=''):
     body = [
         '<!doctype html><html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
-        f'<title>{number} · PayPromise</title>',
-        '<style>body{font:16px/1.5 system-ui;background:#f5f7f4;color:#20332e;margin:auto;max-width:960px;padding:18px}'
-        'section{background:white;border:1px solid #dce5df;border-radius:12px;padding:18px;margin:14px 0}'
-        'label,input,textarea{display:block}input,textarea{box-sizing:border-box;width:100%;padding:8px;margin:5px 0 12px}'
-        'button,a{color:#11634c}button{padding:8px 14px}</style></head><body>',
-        '<header>PayPromise</header><main>',
-        f'<h1>{number}</h1>',
-        f'<p>{_text(invoice["client_name"])} · {_text(format_money(invoice["amount_paise"]))} · due {_text(invoice["due_date"])}</p>',
+        f'<title>{number} · PayPromise</title><style>{STYLE}{PUBLIC_STYLE}</style></head><body>',
+        '<main class="public-shell">',
+        '<div class="public-brand"><span class="brand-mark">PP</span><strong>PayPromise</strong></div>',
+        '<section class="card public-invoice-card">',
+        '<div class="public-invoice-title">',
+        f'<div><p class="eyebrow">Payment request</p><h1>{number}</h1>',
+        f'<div class="public-invoice-meta"><span>From <strong>{_text(settings.get("business_name") or "PayPromise")}</strong></span>',
+        f'<span>Due <strong>{_text(invoice["due_date"])}</strong></span>',
+        f'<span>Client <strong>{_text(invoice["client_name"])}</strong></span></div></div>',
+        f'<span class="status status-{invoice["status"]}">{_text(invoice["status"].replace("_", " "))}</span>',
+        '</div>',
     ]
     if invoice.get('description'):
-        body.append(f'<p>{_text(invoice["description"])}</p>')
+        body.append(f'<p class="page-subtitle">{_text(invoice["description"])}</p>')
     if message:
-        body.append(f'<p>{_text(message)}</p>')
-    body.append('<section><h2>Payment</h2>')
+        body.append(f'<div class="success-message" role="status">{_text(message)}</div>')
+    body.extend(['<div class="payment-layout"><section class="payment-box">', '<p class="eyebrow">Amount due</p>',
+                 f'<h2>{_text(format_money(invoice["amount_paise"]))}</h2>'])
     uri = upi_uri(invoice, settings)
     if uri:
         body.extend([
-            f'<p>Pay {_text(format_money(invoice["amount_paise"]))} by UPI to {_text(settings["upi_id"])}.</p>',
-            f'<img alt="UPI payment QR code" src="{_attr(_qr_url(uri))}" width="240" height="240">',
-            f'<p>{_text(uri)}</p>',
+            f'<p>Scan the QR code with your UPI app to pay { _text(settings["upi_id"]) }.</p>',
+            f'<div class="qr-frame"><img alt="UPI payment QR code" src="{_attr(_qr_url(uri))}" width="220" height="220"></div>',
+            f'<p class="upi-code">{_text(uri)}</p>',
         ])
     else:
         body.append('<p>Payment instructions are not configured yet. Reply below with an update.</p>')
     body.append('</section>')
     if invoice['status'] not in ('draft', 'paid', 'cancelled'):
         body.extend([
-            '<section><h2>Send an update</h2>',
+            '<section class="reply-box"><p class="eyebrow">Need to update the owner?</p><h2>Send an update</h2>',
             f'<form method="post" action="/p/{invoice_id}/reply"><input name="kind" value="promise" type="hidden">',
-            '<label>I will pay on (YYYY-MM-DD)</label><input name="note" type="date" required><button>Promise payment</button></form>',
+            '<label class="field"><span class="field-label">I will pay on</span><input class="input" name="note" type="date" required></label><button class="button-primary">Promise payment</button></form>',
             f'<form method="post" action="/p/{invoice_id}/reply"><input name="kind" value="dispute" type="hidden">',
-            '<label>Problem or question</label><textarea name="note" required></textarea><button>Send problem</button></form>',
+            '<label class="field"><span class="field-label">Problem or question</span><textarea class="textarea" name="note" required></textarea></label><button class="button-secondary">Send problem</button></form>',
             f'<form method="post" action="/p/{invoice_id}/reply"><input name="kind" value="paid" type="hidden">',
-            '<label>Payment reference (optional)</label><input name="note"><button>I paid</button></form>',
-            '</section>',
-            f'<form method="post" action="/stop/{invoice_id}"><button>Stop future reminders</button></form>',
+            '<label class="field"><span class="field-label">Payment reference (optional)</span><input class="input" name="note"></label><button class="button-secondary">I paid</button></form>',
+            '</section></div>',
+            f'<form class="stop-form" method="post" action="/stop/{invoice_id}"><button class="button-quiet">Stop future reminders</button></form>',
         ])
-    body.append('</main></body></html>')
+    else:
+        body.append('</div>')
+    body.extend(['</section></main></body></html>'])
     return ''.join(body)

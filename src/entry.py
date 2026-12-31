@@ -39,15 +39,22 @@ def _redirect(location, cookie_header=None):
 
 def _login_page(error=''):
     root, main = layout('Owner login')
-    node(main, 'h1', 'Owner login')
+    shell = node(main, 'div', class_='auth-shell')
+    card = node(shell, 'section', class_='card auth-card')
+    node(card, 'div', 'PP', class_='auth-logo')
+    node(card, 'p', 'Owner access', class_='eyebrow')
+    node(card, 'h1', 'Welcome back')
+    node(card, 'p', 'Sign in to review invoices, approve reminders, and stay on top of receivables.')
     if error:
-        node(main, 'p', error)
-    form = node(main, 'form', method='post', action='/login')
-    node(form, 'label', 'Email')
-    node(form, 'input', name='email', type='email', autocomplete='username', required='required')
-    node(form, 'label', 'Password')
-    node(form, 'input', name='password', type='password', autocomplete='current-password', required='required')
-    node(form, 'button', 'Sign in')
+        node(card, 'div', error, class_='alert', role='alert')
+    form = node(card, 'form', method='post', action='/login', class_='auth-form')
+    email = node(form, 'label', class_='field')
+    node(email, 'span', 'Email address', class_='field-label')
+    node(email, 'input', name='email', type='email', autocomplete='username', required='required', class_='input')
+    password = node(form, 'label', class_='field')
+    node(password, 'span', 'Password', class_='field-label')
+    node(password, 'input', name='password', type='password', autocomplete='current-password', required='required', class_='input')
+    node(form, 'button', 'Sign in to dashboard', class_='button-primary')
     return render(root)
 
 
@@ -116,6 +123,8 @@ class Default(WorkerEntrypoint):
                     invoice = await store.get_public(invoice_id)
                     return _response(public_invoice_page(invoice, settings, 'Future reminders have been stopped.'))
                 if len(parts) == 3 and parts[2] == 'reply':
+                    if request.method == 'GET':
+                        return _redirect('/p/' + invoice_id)
                     if request.method != 'POST':
                         return Response('Method not allowed', status=405)
                     form = _form_values(await request.form_data())
@@ -182,9 +191,14 @@ class Default(WorkerEntrypoint):
 
     async def scheduled(self, controller, env, ctx):
         """Process at most one due reminder per account per cron invocation."""
-        db = D1Database(env.DB)
-        base_url = _env_value(env, 'PUBLIC_BASE_URL').rstrip('/')
-        settings = _delivery_settings(env)
+        # Cloudflare's Python scheduled invocation may provide no environment
+        # argument even though HTTP fetches expose the same bindings as
+        # self.env. Use the invocation environment when present and fall back
+        # to the WorkerEntrypoint environment for deployed cron triggers.
+        runtime_env = env or self.env
+        db = D1Database(runtime_env.DB)
+        base_url = _env_value(runtime_env, 'PUBLIC_BASE_URL').rstrip('/')
+        settings = _delivery_settings(runtime_env)
         accounts = await db.all('SELECT id FROM accounts WHERE disabled = 0')
         for account in accounts:
             store = InvoiceStore(db, account['id'])

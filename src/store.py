@@ -187,9 +187,10 @@ class InvoiceStore:
         now = now or utc_now()
         invoice = await self.get(invoice_id)
         client_reply(invoice, kind, note, now)
-        args = (invoice['status'], invoice.get('promised_date'), invoice_id) + ((self.account_id,) if self.account_id else ())
-        await self.db.batch([('UPDATE invoices SET status = ?, promised_date = ? WHERE id = ?' + (' AND account_id = ?' if self.account_id else ''), args),
-                             self.event(invoice_id, 'client', invoice['events'][-1]['note'], now)])
+        owner = self if self.account_id else InvoiceStore(self.db, invoice.get('account_id'))
+        args = (invoice['status'], invoice.get('promised_date'), invoice_id) + ((owner.account_id,) if owner.account_id else ())
+        await self.db.batch([('UPDATE invoices SET status = ?, promised_date = ? WHERE id = ?' + (' AND account_id = ?' if owner.account_id else ''), args),
+                             owner.event(invoice_id, 'client', invoice['events'][-1]['note'], now)])
 
     async def stop_reminders(self, invoice_id, now=None):
         """Stop future reminders from a public client link."""
@@ -197,8 +198,9 @@ class InvoiceStore:
         invoice = await self.get_public(invoice_id)
         if invoice['status'] in ('draft', 'paid', 'cancelled'):
             raise ValueError('This invoice is not accepting reminder changes.')
-        args = (invoice_id,) + ((self.account_id,) if self.account_id else ())
+        owner = self if self.account_id else InvoiceStore(self.db, invoice.get('account_id'))
+        args = (invoice_id,) + ((owner.account_id,) if owner.account_id else ())
         await self.db.batch([
-            ('UPDATE invoices SET paused = 1 WHERE id = ?' + (' AND account_id = ?' if self.account_id else ''), args),
-            self.event(invoice_id, 'client', 'Client stopped reminders', now),
+            ('UPDATE invoices SET paused = 1 WHERE id = ?' + (' AND account_id = ?' if owner.account_id else ''), args),
+            owner.event(invoice_id, 'client', 'Client stopped reminders', now),
         ])
