@@ -5,7 +5,7 @@ from store import D1Database, InvoiceStore
 from tool_logic import call_tool
 from mcp import handle_rpc
 from dashboard import layout, node, render, dashboard_page, invoice_page, dashboard_action
-from security import login, session_account, check_csrf, account_from_mcp
+from security import login, session_account, check_csrf, account_from_mcp, enforce_rate_limit
 from scheduler import process_due
 from public import invoice_page as public_invoice_page
 
@@ -72,6 +72,7 @@ async def _public_settings(db, env):
     return {
         'business_name': row.get('business_name') or _env_value(env, 'BUSINESS_NAME', 'PayPromise'),
         'reply_to': row.get('reply_to_email') or _env_value(env, 'REPLY_TO_EMAIL'),
+        'qr_provider_url': _env_value(env, 'QR_PROVIDER_URL'),
         'upi_id': row.get('upi_id') or _env_value(env, 'UPI_ID'),
     }
 
@@ -119,6 +120,7 @@ class Default(WorkerEntrypoint):
                     settings = await _public_settings(db, self.env)
                     if request.method == 'GET':
                         return _response(public_invoice_page(invoice, settings, 'Use the button below to stop future reminders.'))
+                    await enforce_rate_limit(db, 'public-stop:' + request.headers.get('CF-Connecting-IP', 'unknown') + ':' + invoice_id, 5)
                     await store.stop_reminders(invoice_id)
                     invoice = await store.get_public(invoice_id)
                     return _response(public_invoice_page(invoice, settings, 'Future reminders have been stopped.'))
@@ -127,6 +129,7 @@ class Default(WorkerEntrypoint):
                         return _redirect('/p/' + invoice_id)
                     if request.method != 'POST':
                         return Response('Method not allowed', status=405)
+                    await enforce_rate_limit(db, 'public-reply:' + request.headers.get('CF-Connecting-IP', 'unknown') + ':' + invoice_id, 10)
                     form = _form_values(await request.form_data())
                     await store.reply(invoice_id, form.get('kind', ''), str(form.get('note', '')).strip())
                     invoice = await store.get_public(invoice_id)
@@ -138,6 +141,8 @@ class Default(WorkerEntrypoint):
                 if invoice['status'] == 'draft':
                     return Response('Not found', status=404)
                 return _response(public_invoice_page(invoice, await _public_settings(db, self.env)))
+            except PermissionError as exc:
+                return Response(str(exc), status=429)
             except ValueError:
                 return Response('Invoice not found or this action is no longer available.', status=404)
         if path.startswith('/mcp/') and request.method == 'POST' and db:

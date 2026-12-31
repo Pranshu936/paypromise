@@ -17,8 +17,8 @@ async def process_due(store, settings, resolve_links, now=None, provider=None):
         await db.batch([("UPDATE invoices SET status = 'active', promised_date = NULL WHERE id = ? AND status = 'promised' AND promised_date < ?" + account_clause,
                          (row['id'], today.isoformat()) + account_arg),
                         store.event(row['id'], 'system', 'Promise date passed; reminders resumed', now)])
-    candidates = await db.all("SELECT f.id, f.invoice_id FROM followups f JOIN invoices i ON i.id = f.invoice_id WHERE f.state = 'pending' AND f.scheduled_at <= ? AND i.status = 'active' AND i.paused = 0" + (' AND f.account_id = ? AND i.account_id = ?' if store.account_id else '') + " ORDER BY f.scheduled_at, f.id",
-                              (timestamp,) + ((store.account_id, store.account_id) if store.account_id else ()))
+    candidates = await db.all("SELECT f.id, f.invoice_id, f.attempts FROM followups f JOIN invoices i ON i.id = f.invoice_id WHERE f.state = 'pending' AND f.scheduled_at <= ? AND (f.next_attempt_at IS NULL OR f.next_attempt_at <= ?) AND i.status = 'active' AND i.paused = 0" + (' AND f.account_id = ? AND i.account_id = ?' if store.account_id else '') + " ORDER BY f.scheduled_at, f.id",
+                              (timestamp, timestamp) + ((store.account_id, store.account_id) if store.account_id else ()))
     day_start = stamp(datetime.combine(today, datetime.min.time(), IST))
     three_days_ago = stamp(now - timedelta(days=3))
     for candidate in candidates:
@@ -58,6 +58,10 @@ async def process_due(store, settings, resolve_links, now=None, provider=None):
                             store.event(invoice['id'], 'system', 'Reminder accepted by email provider', now)])
             counts['sent'] += 1
         except Exception as exc:
-            await db.run("UPDATE followups SET state = 'failed', error = ? WHERE id = ? AND state = 'sending'" + account_clause, (str(exc), candidate['id']) + account_arg)
+            attempts = int(candidate.get('attempts') or 0) + 1
+            retry_minutes = min(24 * 60, 15 * (2 ** min(attempts - 1, 5)))
+            retry_at = stamp(now + timedelta(minutes=retry_minutes))
+            await db.run("UPDATE followups SET state = 'pending', attempts = ?, next_attempt_at = ?, error = ? WHERE id = ? AND state = 'sending'" + account_clause,
+                         (attempts, retry_at, str(exc)[:1000], candidate['id']) + account_arg)
             counts['failed'] += 1
     return counts

@@ -24,6 +24,7 @@ class SQLiteDatabase:
         self.conn = sqlite3.connect(':memory:')
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript((ROOT / 'migrations/0001_business.sql').read_text())
+        self.conn.executescript('ALTER TABLE followups ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0; ALTER TABLE followups ADD COLUMN next_attempt_at TEXT;')
 
     async def all(self, sql, args=()):
         return [dict(row) for row in self.conn.execute(sql, args).fetchall()]
@@ -83,6 +84,20 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('₹123.45', self.sent[0][0]['text'])
         self.assertTrue(self.sent[0][1].startswith('paypromise/'))
 
+    async def test_delivery_failure_is_scheduled_for_retry(self):
+        await self.store.start(self.invoice['id'], self.now)
+
+        async def failing_provider(payload, key):
+            raise RuntimeError('temporary provider outage')
+
+        counts = await process_due(self.store, self.settings, self.links, self.now, failing_provider)
+        self.assertEqual(counts['failed'], 1)
+        followup = next(step for step in (await self.store.get(self.invoice['id']))['followups'] if step['attempts'] == 1)
+        self.assertEqual(followup['state'], 'pending')
+        self.assertEqual(followup['attempts'], 1)
+        self.assertIn('temporary provider outage', followup['error'])
+        self.assertGreater(followup['next_attempt_at'], stamp(self.now))
+
     async def test_promise_and_spacing(self):
         invoice_id = self.invoice['id']
         await self.store.start(invoice_id, self.now)
@@ -113,6 +128,10 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Please check the amount', owner_page)
         await call_tool(self.store, 'mark_paid', dict(invoice_id=self.invoice['id']), self.now)
         self.assertEqual((await self.store.get(self.invoice['id']))['status'], 'paid')
+
+    async def test_malformed_followup_is_rejected(self):
+        with self.assertRaises(ValueError):
+            await self.store.create({**self.data, 'followups': ['not-an-object']}, self.now)
 
     async def test_dashboard_and_edit(self):
         page = await dashboard_page(self.store, now=self.now)
@@ -187,6 +206,8 @@ class SecurityIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.db.row_factory = sqlite3.Row
         self.db.executescript((ROOT / 'migrations/0001_business.sql').read_text())
         self.db.executescript((ROOT / 'migrations/0002_security.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0003_backfill_scoped_rows.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0004_delivery_and_token_indexes.sql').read_text())
         self.a_id, self.a_mcp = await create_account(self.db_adapter, 'a@example.test', 'a-very-long-password')
         self.b_id, self.b_mcp = await create_account(self.db_adapter, 'b@example.test', 'b-very-long-password')
         self.a = InvoiceStore(self.db_adapter, self.a_id)
@@ -275,6 +296,8 @@ class BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.db.row_factory = sqlite3.Row
         self.db.executescript((ROOT / 'migrations/0001_business.sql').read_text())
         self.db.executescript((ROOT / 'migrations/0002_security.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0003_backfill_scoped_rows.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0004_delivery_and_token_indexes.sql').read_text())
 
     async def asyncTearDown(self):
         self.db.close()
