@@ -1,0 +1,10 @@
+demo/
+node_modules/
+work/
+.wrangler/
+__pycache__/
+*.pyc
+.venv/
+.venv-workers/
+python_modules/
+pylock.toml
