@@ -275,3 +275,11 @@ pyproject.toml
 - Set `PUBLIC_BASE_URL` to the HTTPS Worker URL.
 - Verify the Resend sender before enabling real delivery.
 - Set `DRY_RUN=true` while configuring the first deployment.
+
+
+<img width="1470" height="956" alt="Screenshot 2027-01-01 at 12 00 03 AM" src="https://github.com/user-attachments/assets/77e20a8e-1c74-4f95-a5ba-6784cce062f5" />
+<img width="1470" height="956" alt="Screenshot 2026-12-31 at 11 59 01 PM" src="https://github.com/user-attachments/assets/5a5b84ea-d8b5-46e5-bad0-5cec4fa9c799" />
+<img width="1470" height="956" alt="Screenshot 2026-12-31 at 11 58 56 PM" src="https://github.com/user-attachments/assets/ee46aa82-143c-418e-8e4d-3517ab687713" />
+<img width="1470" height="956" alt="Screenshot 2026-12-31 at 11 58 51 PM" src="https://github.com/user-attachments/assets/b6875ded-6a67-4cc3-8b61-6c6c4bbcc1a9" />
+<img width="1470" height="956" alt="Screenshot 2026-12-31 at 11 58 37 PM" src="https://github.com/user-attachments/assets/c07e8897-06f9-4457-a639-43e7a84755e0" />
+<img width="1470" height="956" alt="Screenshot 2026-12-31 at 11 58 01 PM" src="https://github.com/user-attachments/assets/782d7243-d768-4cce-b4d1-900ac3917e0c" />
