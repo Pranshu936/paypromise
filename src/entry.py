@@ -3,6 +3,7 @@ import json
 from workers import WorkerEntrypoint, Response
 from store import D1Database, InvoiceStore
 from tool_logic import call_tool
+from mcp import handle_rpc
 from dashboard import layout, node, render, dashboard_page, invoice_page, dashboard_action
 from security import login, session_account, check_csrf, account_from_mcp
 
@@ -75,10 +76,17 @@ class Default(WorkerEntrypoint):
             if not account:
                 return Response.json({'error': 'Unauthorized'}, status=401)
             try:
-                args = _form_values(await request.json())
-                if not isinstance(args, dict):
-                    raise ValueError('Provide tool arguments as an object.')
-                result = await call_tool(InvoiceStore(db, account['id']), args.pop('tool', ''), args)
+                payload = _form_values(await request.json())
+                if not isinstance(payload, dict):
+                    raise ValueError('Provide a JSON-RPC request object.')
+                # MCP uses JSON-RPC 2.0. Keep the older direct {tool, ...} shape
+                # working for existing service-binding callers.
+                if payload.get('jsonrpc') == '2.0':
+                    response = await handle_rpc(InvoiceStore(db, account['id']), payload)
+                    if response is None:
+                        return Response('', status=202)
+                    return Response.json(response)
+                result = await call_tool(InvoiceStore(db, account['id']), payload.pop('tool', ''), payload)
                 return Response.json(result)
             except (ValueError, TypeError) as exc:
                 return Response.json({'error': str(exc)}, status=400)

@@ -14,6 +14,7 @@ from scheduler import process_due
 from tool_logic import call_tool
 from dashboard import dashboard_page, invoice_page, dashboard_action
 from security import create_account, login, verify_secret
+from mcp import handle_rpc
 
 
 class SQLiteDatabase:
@@ -188,6 +189,34 @@ class SecurityIsolationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.b.action(self.invoice['id'], 'paid')
         self.assertEqual((await self.a.get(self.invoice['id']))['status'], 'draft')
+
+
+class MCPTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = SQLiteDatabase()
+        self.store = InvoiceStore(self.db)
+
+    async def asyncTearDown(self):
+        self.db.conn.close()
+
+    async def test_initialize_and_tools_list(self):
+        initialized = await handle_rpc(self.store, {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
+        self.assertEqual(initialized['result']['protocolVersion'], '2025-03-26')
+        listed = await handle_rpc(self.store, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
+        self.assertEqual({tool['name'] for tool in listed['result']['tools']},
+                         {'create_invoice', 'list_invoices', 'get_replies', 'update_followups', 'mark_paid'})
+
+    async def test_tools_call_returns_mcp_content(self):
+        response = await handle_rpc(self.store, {
+            'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+            'params': {'name': 'list_invoices', 'arguments': {}},
+        })
+        self.assertEqual(response['result']['content'][0]['type'], 'text')
+        self.assertEqual(response['result']['isError'], False)
+
+    async def test_notifications_have_no_response(self):
+        response = await handle_rpc(self.store, {'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        self.assertIsNone(response)
 
 
 if __name__ == '__main__':
