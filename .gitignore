@@ -1,10 +1,37 @@
-demo/
-node_modules/
-work/
+# Deployment-local Cloudflare configuration and state
+wrangler.jsonc
+wrangler.jsonc.backup.*
 .wrangler/
-__pycache__/
-*.pyc
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+
+# Python environments, caches, and generated artifacts
 .venv/
-.venv-workers/
+.venv-*/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Cloudflare/Python generated support files
 python_modules/
 pylock.toml
+
+# JavaScript dependencies and local build output
+node_modules/
+dist/
+build/
+work/
+demo/
+
+# Operating-system and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*.local.json
