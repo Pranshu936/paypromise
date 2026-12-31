@@ -75,6 +75,16 @@ class InvoiceStore:
         invoice['events'] = await self.db.all('SELECT e.actor,e.note,e.created_at FROM events e WHERE e.invoice_id = ?' + escope + ' ORDER BY created_at,id', (invoice_id,) + eargs)
         return invoice
 
+    async def get_public(self, invoice_id):
+        """Read only fields needed by the public page, without timeline queries."""
+        scope, scope_args = self._scope('i')
+        rows = await self.db.all('SELECT i.* FROM invoices i WHERE i.id = ?' + scope, (invoice_id,) + scope_args)
+        if not rows:
+            raise ValueError('Invoice not found. Check the invoice ID.')
+        invoice = dict(rows[0])
+        invoice['paused'] = bool(invoice['paused'])
+        return invoice
+
     async def list(self, now=None):
         now = now or utc_now()
         scope, scope_args = self._scope('i')
@@ -180,3 +190,15 @@ class InvoiceStore:
         args = (invoice['status'], invoice.get('promised_date'), invoice_id) + ((self.account_id,) if self.account_id else ())
         await self.db.batch([('UPDATE invoices SET status = ?, promised_date = ? WHERE id = ?' + (' AND account_id = ?' if self.account_id else ''), args),
                              self.event(invoice_id, 'client', invoice['events'][-1]['note'], now)])
+
+    async def stop_reminders(self, invoice_id, now=None):
+        """Stop future reminders from a public client link."""
+        now = now or utc_now()
+        invoice = await self.get_public(invoice_id)
+        if invoice['status'] in ('draft', 'paid', 'cancelled'):
+            raise ValueError('This invoice is not accepting reminder changes.')
+        args = (invoice_id,) + ((self.account_id,) if self.account_id else ())
+        await self.db.batch([
+            ('UPDATE invoices SET paused = 1 WHERE id = ?' + (' AND account_id = ?' if self.account_id else ''), args),
+            self.event(invoice_id, 'client', 'Client stopped reminders', now),
+        ])

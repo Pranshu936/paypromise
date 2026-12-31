@@ -1,0 +1,10 @@
+{
+  "name": "paypromise",
+  "main": "src/entry.py",
+  "compatibility_date": "2026-03-01",
+  "compatibility_flags": ["python_workers"],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "d1_databases": []
+}

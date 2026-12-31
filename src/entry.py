@@ -6,6 +6,8 @@ from tool_logic import call_tool
 from mcp import handle_rpc
 from dashboard import layout, node, render, dashboard_page, invoice_page, dashboard_action
 from security import login, session_account, check_csrf, account_from_mcp
+from scheduler import process_due
+from public import invoice_page as public_invoice_page
 
 
 def _cookie(request, name):
@@ -49,6 +51,36 @@ def _login_page(error=''):
     return render(root)
 
 
+def _env_value(env, name, default=''):
+    try:
+        value = getattr(env, name)
+    except AttributeError:
+        return default
+    return value if value is not None else default
+
+
+async def _public_settings(db, env):
+    rows = await db.all('SELECT business_name, reply_to_email, upi_id FROM business_settings WHERE id = 1')
+    row = dict(rows[0]) if rows else {}
+    return {
+        'business_name': row.get('business_name') or _env_value(env, 'BUSINESS_NAME', 'PayPromise'),
+        'reply_to': row.get('reply_to_email') or _env_value(env, 'REPLY_TO_EMAIL'),
+        'upi_id': row.get('upi_id') or _env_value(env, 'UPI_ID'),
+    }
+
+
+def _delivery_settings(env):
+    api_key = _env_value(env, 'RESEND_API_KEY')
+    dry_run = str(_env_value(env, 'DRY_RUN', 'false')).lower() in ('1', 'true', 'yes')
+    return {
+        'dry_run': dry_run or not bool(api_key),
+        'api_key': api_key,
+        'from_address': _env_value(env, 'FROM_ADDRESS'),
+        'business_name': _env_value(env, 'BUSINESS_NAME', 'PayPromise'),
+        'reply_to': _env_value(env, 'REPLY_TO_EMAIL'),
+    }
+
+
 class Default(WorkerEntrypoint):
     async def greet(self, name):
         return f"Hello, {name or 'World'}! PayPromise is connected."
@@ -68,6 +100,37 @@ class Default(WorkerEntrypoint):
                 return _redirect('/dashboard', f'session={session}.{csrf}; Max-Age=1209600; Path=/; HttpOnly; Secure; SameSite=Lax')
             except (PermissionError, ValueError) as exc:
                 return _response(_login_page(str(exc)), status=401)
+        if (path.startswith('/p/') or path.startswith('/stop/')) and db:
+            parts = path.strip('/').split('/')
+            invoice_id = parts[1] if len(parts) > 1 else ''
+            store = InvoiceStore(db)
+            try:
+                if path.startswith('/stop/'):
+                    if request.method not in ('GET', 'POST'):
+                        return Response('Method not allowed', status=405)
+                    invoice = await store.get_public(invoice_id)
+                    settings = await _public_settings(db, self.env)
+                    if request.method == 'GET':
+                        return _response(public_invoice_page(invoice, settings, 'Use the button below to stop future reminders.'))
+                    await store.stop_reminders(invoice_id)
+                    invoice = await store.get_public(invoice_id)
+                    return _response(public_invoice_page(invoice, settings, 'Future reminders have been stopped.'))
+                if len(parts) == 3 and parts[2] == 'reply':
+                    if request.method != 'POST':
+                        return Response('Method not allowed', status=405)
+                    form = _form_values(await request.form_data())
+                    await store.reply(invoice_id, form.get('kind', ''), str(form.get('note', '')).strip())
+                    invoice = await store.get_public(invoice_id)
+                    settings = await _public_settings(db, self.env)
+                    return _response(public_invoice_page(invoice, settings, 'Your update was sent to the owner.'))
+                if request.method != 'GET':
+                    return Response('Method not allowed', status=405)
+                invoice = await store.get_public(invoice_id)
+                if invoice['status'] == 'draft':
+                    return Response('Not found', status=404)
+                return _response(public_invoice_page(invoice, await _public_settings(db, self.env)))
+            except ValueError:
+                return Response('Invoice not found or this action is no longer available.', status=404)
         if path.startswith('/mcp/') and request.method == 'POST' and db:
             try:
                 account = await account_from_mcp(db, path.rsplit('/', 1)[-1], ip=request.headers.get('CF-Connecting-IP', 'unknown'))
@@ -116,6 +179,20 @@ class Default(WorkerEntrypoint):
         if path == '/':
             return Response('PayPromise Python Worker. The application logic runs in Python.')
         return Response('Not found', status=404)
+
+    async def scheduled(self, controller, env, ctx):
+        """Process at most one due reminder per account per cron invocation."""
+        db = D1Database(env.DB)
+        base_url = _env_value(env, 'PUBLIC_BASE_URL').rstrip('/')
+        settings = _delivery_settings(env)
+        accounts = await db.all('SELECT id FROM accounts WHERE disabled = 0')
+        for account in accounts:
+            store = InvoiceStore(db, account['id'])
+            resolve_links = lambda invoice_id, base=base_url: {
+                'pay_link': f'{base}/p/{invoice_id}',
+                'stop_link': f'{base}/stop/{invoice_id}',
+            }
+            await process_due(store, settings, resolve_links)
 
     async def call_tool(self, name, arguments_json):
         # This method is for the Worker service binding. No HTTP route calls it.

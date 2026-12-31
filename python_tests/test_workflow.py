@@ -16,6 +16,7 @@ from dashboard import dashboard_page, invoice_page, dashboard_action
 from security import BootstrapAlreadyComplete, create_account, login, rotate_mcp_secret, verify_secret
 from bootstrap import bootstrap_owner
 from mcp import handle_rpc
+from public import invoice_page as public_invoice_page, upi_uri
 
 
 class SQLiteDatabase:
@@ -137,6 +138,38 @@ class SchedulingTests(unittest.TestCase):
         client_reply(invoice, 'promise', '2027-01-02', now)
         self.assertFalse(resume_expired_promise(invoice, now + timedelta(days=2)))
         self.assertTrue(resume_expired_promise(invoice, now + timedelta(days=3)))
+
+
+class PublicPaymentTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = SQLiteDatabase()
+        self.store = InvoiceStore(self.db)
+        now = datetime(2026, 12, 31, 6, tzinfo=timezone.utc)
+        self.invoice = await self.store.create(dict(client_name='Asha', amount='123.45',
+            due_date='2026-12-31', number='PP-PUBLIC'), now)
+        await self.store.start(self.invoice['id'], now)
+        self.invoice = await self.store.get(self.invoice['id'])
+        self.settings = dict(business_name='Studio & Co', upi_id='studio@upi')
+
+    async def asyncTearDown(self):
+        self.db.conn.close()
+
+    async def test_public_page_has_payment_qr_and_reply_forms(self):
+        uri = upi_uri(self.invoice, self.settings)
+        self.assertIn('upi://pay?', uri)
+        self.assertIn('pa=studio%40upi', uri)
+        page = public_invoice_page(self.invoice, self.settings)
+        self.assertIn('quickchart.io/qr', page)
+        self.assertIn('/reply', page)
+        self.assertIn('Stop future reminders', page)
+
+    async def test_client_reply_and_stop_are_recorded(self):
+        await self.store.reply(self.invoice['id'], 'dispute', 'The amount needs checking')
+        updated = await self.store.get(self.invoice['id'])
+        self.assertEqual(updated['status'], 'disputed')
+        self.assertTrue(any(event['actor'] == 'client' for event in updated['events']))
+        await self.store.stop_reminders(self.invoice['id'])
+        self.assertTrue((await self.store.get(self.invoice['id']))['paused'])
 
 
 class SecurityIsolationTests(unittest.IsolatedAsyncioTestCase):
