@@ -13,6 +13,7 @@ from store import InvoiceStore, DuplicateInvoice
 from scheduler import process_due
 from tool_logic import call_tool
 from dashboard import dashboard_page, invoice_page, dashboard_action
+from security import create_account, login, verify_secret
 
 
 class SQLiteDatabase:
@@ -134,6 +135,59 @@ class SchedulingTests(unittest.TestCase):
         client_reply(invoice, 'promise', '2027-01-02', now)
         self.assertFalse(resume_expired_promise(invoice, now + timedelta(days=2)))
         self.assertTrue(resume_expired_promise(invoice, now + timedelta(days=3)))
+
+
+class SecurityIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript((ROOT / 'migrations/0001_business.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0002_security.sql').read_text())
+        self.a_id, self.a_mcp = await create_account(self.db_adapter, 'a@example.test', 'a-very-long-password')
+        self.b_id, self.b_mcp = await create_account(self.db_adapter, 'b@example.test', 'b-very-long-password')
+        self.a = InvoiceStore(self.db_adapter, self.a_id)
+        self.b = InvoiceStore(self.db_adapter, self.b_id)
+        now = datetime(2026, 12, 31, 6, tzinfo=timezone.utc)
+        self.invoice = await self.a.create(dict(client_name='Asha', amount='10', due_date='2026-12-31', number='A-1'), now)
+
+    @property
+    def db_adapter(self):
+        parent = self
+
+        class Adapter:
+            async def all(_, sql, args=()):
+                return [dict(row) for row in parent.db.execute(sql, args).fetchall()]
+
+            async def run(_, sql, args=()):
+                with parent.db:
+                    cursor = parent.db.execute(sql, args)
+                return {'meta': {'changes': cursor.rowcount}}
+
+            async def batch(_, statements):
+                with parent.db:
+                    for sql, args in statements:
+                        parent.db.execute(sql, args)
+
+        return Adapter()
+
+    async def asyncTearDown(self):
+        self.db.close()
+
+    async def test_each_account_only_sees_its_own_rows_and_token_is_hashed(self):
+        self.assertEqual(await self.b.list(), [])
+        with self.assertRaises(ValueError):
+            await self.b.get(self.invoice['id'])
+        stored_hashes = [row['mcp_token_hash'] for row in self.db.execute('SELECT mcp_token_hash FROM accounts')]
+        self.assertNotIn(self.a_mcp, stored_hashes)
+        session, csrf, account_id = await login(self.db_adapter, 'a@example.test', 'a-very-long-password')
+        self.assertEqual(account_id, self.a_id)
+        self.assertTrue(session and csrf)
+        self.assertTrue(verify_secret(self.a_mcp, (await self.db_adapter.all('SELECT mcp_token_hash FROM accounts WHERE id = ?', (self.a_id,)))[0]['mcp_token_hash']))
+
+    async def test_other_account_cannot_change_invoice(self):
+        with self.assertRaises(ValueError):
+            await self.b.action(self.invoice['id'], 'paid')
+        self.assertEqual((await self.a.get(self.invoice['id']))['status'], 'draft')
 
 
 if __name__ == '__main__':

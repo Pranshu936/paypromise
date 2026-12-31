@@ -34,7 +34,11 @@ def render(root):
     return '<!doctype html>' + ET.tostring(root, encoding='unicode', method='html')
 
 
-async def dashboard_page(store, status=None, now=None):
+def csrf_field(parent, token):
+    node(parent, 'input', name='csrf', value=token, type='hidden')
+
+
+async def dashboard_page(store, status=None, now=None, csrf_token=''):
     invoices = await store.list(now or utc_now())
     root, main = layout('Dashboard')
     node(main, 'h1', 'Invoice dashboard')
@@ -66,7 +70,7 @@ async def dashboard_page(store, status=None, now=None):
     return render(root)
 
 
-async def invoice_page(store, invoice_id):
+async def invoice_page(store, invoice_id, csrf_token=''):
     invoice = await store.get(invoice_id)
     root, main = layout(invoice['number'])
     node(main, 'a', '← Dashboard', href='/dashboard')
@@ -75,6 +79,7 @@ async def invoice_page(store, invoice_id):
     section = node(main, 'section')
     node(section, 'h2', 'Edit invoice')
     form = node(section, 'form', method='post', action=f'/dashboard/{invoice_id}/edit')
+    csrf_field(form, csrf_token)
     for title, name, value, kind in [('Number','number',invoice['number'],'text'), ('Client','client_name',invoice['client_name'],'text'),
             ('Email','client_email',invoice['client_email'],'email'), ('Phone','client_phone',invoice['client_phone'],'tel'),
             ('Amount in rupees','amount',f"{invoice['amount_paise'] / 100:.2f}",'text'), ('Issue date','issue_date',invoice['issue_date'],'date'),
@@ -85,6 +90,7 @@ async def invoice_page(store, invoice_id):
     section = node(main, 'section')
     node(section, 'h2', 'Follow-ups')
     form = node(section, 'form', method='post', action=f'/dashboard/{invoice_id}/followups')
+    csrf_field(form, csrf_token)
     for step in invoice['followups']:
         if step['state'] == 'pending':
             field(form, 'Days from due date', 'offset', step['offset_days'], kind='number')
@@ -101,6 +107,7 @@ async def invoice_page(store, invoice_id):
     options = ('start', 'cancel') if invoice['status'] == 'draft' else ('pause', 'resume', 'paid', 'cancel') if invoice['status'] not in ('paid', 'cancelled') else ()
     for action in options:
         form = node(actions, 'form', method='post', action=f'/dashboard/{invoice_id}/{action}')
+        csrf_field(form, csrf_token)
         node(form, 'button', action.capitalize())
     timeline = node(main, 'section')
     node(timeline, 'h2', 'Timeline')
@@ -109,7 +116,11 @@ async def invoice_page(store, invoice_id):
     return render(root)
 
 
-async def dashboard_action(store, invoice_id, action, form):
+async def dashboard_action(store, invoice_id, action, form, csrf_expected=None):
+    if csrf_expected is not None:
+        from security import verify_secret
+        if not verify_secret(form.get('csrf', ''), csrf_expected):
+            raise PermissionError('Invalid CSRF token.')
     if action == 'edit':
         await store.save_details(invoice_id, form)
     elif action == 'followups':
