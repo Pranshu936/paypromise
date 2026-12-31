@@ -13,7 +13,8 @@ from store import InvoiceStore, DuplicateInvoice
 from scheduler import process_due
 from tool_logic import call_tool
 from dashboard import dashboard_page, invoice_page, dashboard_action
-from security import create_account, login, verify_secret
+from security import BootstrapAlreadyComplete, create_account, login, rotate_mcp_secret, verify_secret
+from bootstrap import bootstrap_owner
 from mcp import handle_rpc
 
 
@@ -217,6 +218,63 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_notifications_have_no_response(self):
         response = await handle_rpc(self.store, {'jsonrpc': '2.0', 'method': 'notifications/initialized'})
         self.assertIsNone(response)
+
+
+class BootstrapTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript((ROOT / 'migrations/0001_business.sql').read_text())
+        self.db.executescript((ROOT / 'migrations/0002_security.sql').read_text())
+
+    async def asyncTearDown(self):
+        self.db.close()
+
+    class Adapter:
+        def __init__(self, parent):
+            self.parent = parent
+
+        async def all(self, sql, args=()):
+            return [dict(row) for row in self.parent.db.execute(sql, args).fetchall()]
+
+        async def run(self, sql, args=()):
+            with self.parent.db:
+                cursor = self.parent.db.execute(sql, args)
+            return {'meta': {'changes': cursor.rowcount}}
+
+    async def test_bootstrap_creates_once_and_only_stores_hash(self):
+        db = self.Adapter(self)
+        secret = (await bootstrap_owner(db, 'owner@example.test', 'a-very-long-password'))[1]
+        row = self.db.execute('SELECT password_hash, mcp_token_hash FROM accounts').fetchone()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+        self.assertNotIn(secret, tuple(row))
+        self.assertTrue(verify_secret(secret, row['mcp_token_hash']))
+
+        with self.assertRaises(BootstrapAlreadyComplete):
+            await bootstrap_owner(db, 'second@example.test', 'another-long-password')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+
+    async def test_concurrent_bootstrap_has_one_winner(self):
+        db = self.Adapter(self)
+        results = await asyncio.gather(
+            bootstrap_owner(db, 'first@example.test', 'first-long-password'),
+            bootstrap_owner(db, 'second@example.test', 'second-long-password'),
+            return_exceptions=True,
+        )
+        self.assertEqual(sum(isinstance(result, tuple) for result in results), 1)
+        self.assertEqual(sum(isinstance(result, BootstrapAlreadyComplete) for result in results), 1)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM accounts').fetchone()[0], 1)
+
+    async def test_secret_rotation_requires_password_and_invalidates_old_secret(self):
+        db = self.Adapter(self)
+        old_secret = (await bootstrap_owner(db, 'owner@example.test', 'a-very-long-password'))[1]
+        new_secret = await rotate_mcp_secret(db, 'owner@example.test', 'a-very-long-password')
+        row = self.db.execute('SELECT mcp_token_hash FROM accounts').fetchone()
+        self.assertNotEqual(old_secret, new_secret)
+        self.assertFalse(verify_secret(old_secret, row['mcp_token_hash']))
+        self.assertTrue(verify_secret(new_secret, row['mcp_token_hash']))
+        with self.assertRaises(PermissionError):
+            await rotate_mcp_secret(db, 'owner@example.test', 'wrong-password')
 
 
 if __name__ == '__main__':

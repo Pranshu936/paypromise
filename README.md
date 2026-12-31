@@ -23,7 +23,21 @@ The Worker exposes a Streamable HTTP JSON-RPC MCP endpoint:
 https://YOUR_WORKER_DOMAIN/mcp/YOUR_ACCOUNT_SECRET
 ```
 
-The account secret is returned once by `create_account()` and only its hash is stored in D1. Configure that URL as a remote MCP server in Claude. The endpoint supports `initialize`, `tools/list`, `tools/call`, and `ping`.
+Provision the first owner once, from the repository root, against production D1:
+
+```bash
+uv run python scripts/bootstrap_owner.py --remote --email owner@example.com
+```
+
+The command prompts for the password, atomically refuses to run after an account exists, and prints the generated MCP secret exactly once. Save it immediately. The secret is only hashed in D1. Configure the URL above as a remote MCP server in Claude. The endpoint supports `initialize`, `tools/list`, `tools/call`, and `ping`.
+
+If the one-time output was lost, rotate the secret after verifying the owner password:
+
+```bash
+uv run python scripts/rotate_mcp_secret.py --remote --email owner@example.com
+```
+
+Rotation invalidates the previous MCP secret and prints only the replacement once.
 
 Available tools:
 

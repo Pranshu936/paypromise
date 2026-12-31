@@ -34,9 +34,12 @@ class D1Database:
         return self.convert(await self.statement(sql, args).run())
 
     async def batch(self, statements):
-        from pyodide.ffi import to_js
+        # The Workers RPC bridge unwraps its D1PreparedStatement wrappers when
+        # converting a Python list. Keep the wrappers alive until batch() has
+        # received them; converting the list through pyodide.to_js or a manual
+        # JS Array destroys the borrowed statement proxies too early.
         prepared = [self.statement(sql, args) for sql, args in statements]
-        return self.convert(await self.binding.batch(to_js(prepared)))
+        return self.convert(await self.binding.batch(prepared))
 
 
 class InvoiceStore:

@@ -14,6 +14,10 @@ MCP_LIMIT = 120
 WINDOW_SECONDS = 60
 
 
+class BootstrapAlreadyComplete(RuntimeError):
+    """Raised when the one-time initial account has already been provisioned."""
+
+
 def _b64(value):
     return base64.urlsafe_b64encode(value).decode().rstrip('=')
 
@@ -40,14 +44,45 @@ def new_secret():
     return _b64(secrets.token_bytes(32))
 
 
-async def create_account(db, email, password, now=None):
-    if not isinstance(email, str) or '@' not in email or len(password or '') < 12:
+def _changes(result):
+    if not isinstance(result, dict):
+        return None
+    meta = result.get('meta')
+    if isinstance(meta, dict) and isinstance(meta.get('changes'), int):
+        return meta['changes']
+    if isinstance(result.get('changes'), int):
+        return result['changes']
+    return None
+
+
+async def create_account(db, email, password, now=None, first_only=False):
+    if not isinstance(email, str) or '@' not in email or not isinstance(password, str) or len(password) < 12:
         raise ValueError('Use a valid email and a password of at least 12 characters.')
     now = now or utc_now()
     account_id, mcp_token = new_id(), new_secret()
-    await db.run('INSERT INTO accounts (id,email,password_hash,mcp_token_hash,created_at) VALUES (?,?,?,?,?)',
-                 (account_id, email.strip().lower(), _hash_secret(password), _hash_secret(mcp_token), stamp(now)))
+    sql = 'INSERT INTO accounts (id,email,password_hash,mcp_token_hash,created_at) VALUES (?,?,?,?,?)'
+    args = (account_id, email.strip().lower(), _hash_secret(password), _hash_secret(mcp_token), stamp(now))
+    if first_only:
+        # A single conditional INSERT is the atomic bootstrap gate. Concurrent
+        # attempts cannot both pass the NOT EXISTS predicate in D1.
+        sql = 'INSERT INTO accounts (id,email,password_hash,mcp_token_hash,created_at) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM accounts)'
+    result = await db.run(sql, args)
+    if first_only and _changes(result) != 1:
+        raise BootstrapAlreadyComplete('The initial owner account is already provisioned.')
     return account_id, mcp_token
+
+
+async def rotate_mcp_secret(db, email, password):
+    """Rotate an account's MCP secret after verifying its owner password."""
+    rows = await db.all('SELECT id, password_hash FROM accounts WHERE email = ? COLLATE NOCASE AND disabled = 0', (email.strip(),))
+    if not rows or not verify_secret(password, rows[0]['password_hash']):
+        raise PermissionError('Invalid email or password.')
+    mcp_token = new_secret()
+    result = await db.run('UPDATE accounts SET mcp_token_hash = ? WHERE id = ?',
+                          (_hash_secret(mcp_token), rows[0]['id']))
+    if _changes(result) != 1:
+        raise RuntimeError('MCP secret rotation did not update the account.')
+    return mcp_token
 
 
 async def login(db, email, password, now=None, ip='unknown'):

@@ -62,7 +62,7 @@ class Default(WorkerEntrypoint):
         if path == '/login' and request.method == 'GET':
             return _response(_login_page())
         if path == '/login' and request.method == 'POST' and db:
-            form = _form_values(await request.formData())
+            form = _form_values(await request.form_data())
             try:
                 session, csrf, _ = await login(db, form.get('email', ''), form.get('password', ''), ip=request.headers.get('CF-Connecting-IP', 'unknown'))
                 return _redirect('/dashboard', f'session={session}.{csrf}; Max-Age=1209600; Path=/; HttpOnly; Secure; SameSite=Lax')
@@ -104,7 +104,7 @@ class Default(WorkerEntrypoint):
                     return _response(await dashboard_page(store, csrf_token=csrf_token))
                 return _response(await invoice_page(store, path.split('/')[2], csrf_token=csrf_token))
             if request.method == 'POST':
-                form = _form_values(await request.formData())
+                form = _form_values(await request.form_data())
                 if not await check_csrf(session, form.get('csrf', '')):
                     return Response('Invalid CSRF token.', status=403)
                 bits = path.strip('/').split('/')
