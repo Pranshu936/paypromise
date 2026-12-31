@@ -44,6 +44,11 @@ def new_secret():
     return _b64(secrets.token_bytes(32))
 
 
+def secret_key(secret):
+    """Return a non-secret lookup key for a high-entropy bearer secret."""
+    return secret[:16]
+
+
 def _changes(result):
     if not isinstance(result, dict):
         return None
@@ -60,12 +65,12 @@ async def create_account(db, email, password, now=None, first_only=False):
         raise ValueError('Use a valid email and a password of at least 12 characters.')
     now = now or utc_now()
     account_id, mcp_token = new_id(), new_secret()
-    sql = 'INSERT INTO accounts (id,email,password_hash,mcp_token_hash,created_at) VALUES (?,?,?,?,?)'
-    args = (account_id, email.strip().lower(), _hash_secret(password), _hash_secret(mcp_token), stamp(now))
+    sql = 'INSERT INTO accounts (id,email,password_hash,mcp_token_hash,mcp_token_key,created_at) VALUES (?,?,?,?,?,?)'
+    args = (account_id, email.strip().lower(), _hash_secret(password), _hash_secret(mcp_token), secret_key(mcp_token), stamp(now))
     if first_only:
         # A single conditional INSERT is the atomic bootstrap gate. Concurrent
         # attempts cannot both pass the NOT EXISTS predicate in D1.
-        sql = 'INSERT INTO accounts (id,email,password_hash,mcp_token_hash,created_at) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM accounts)'
+        sql = 'INSERT INTO accounts (id,email,password_hash,mcp_token_hash,mcp_token_key,created_at) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM accounts)'
     result = await db.run(sql, args)
     if first_only and _changes(result) != 1:
         raise BootstrapAlreadyComplete('The initial owner account is already provisioned.')
@@ -78,8 +83,8 @@ async def rotate_mcp_secret(db, email, password):
     if not rows or not verify_secret(password, rows[0]['password_hash']):
         raise PermissionError('Invalid email or password.')
     mcp_token = new_secret()
-    result = await db.run('UPDATE accounts SET mcp_token_hash = ? WHERE id = ?',
-                          (_hash_secret(mcp_token), rows[0]['id']))
+    result = await db.run('UPDATE accounts SET mcp_token_hash = ?, mcp_token_key = ? WHERE id = ?',
+                          (_hash_secret(mcp_token), secret_key(mcp_token), rows[0]['id']))
     if _changes(result) != 1:
         raise RuntimeError('MCP secret rotation did not update the account.')
     return mcp_token
@@ -117,7 +122,11 @@ async def check_csrf(session, token):
 async def account_from_mcp(db, token, now=None, ip='unknown'):
     now = now or utc_now()
     await enforce_rate_limit(db, 'mcp:' + ip, MCP_LIMIT, now)
-    rows = await db.all('SELECT id, email, mcp_token_hash FROM accounts WHERE disabled = 0')
+    rows = await db.all('SELECT id, email, mcp_token_hash FROM accounts WHERE disabled = 0 AND mcp_token_key = ?', (secret_key(token),))
+    # Accounts created before migration 0004 have no lookup key. Keep them
+    # valid until they rotate their MCP secret.
+    if not rows:
+        rows = await db.all('SELECT id, email, mcp_token_hash FROM accounts WHERE disabled = 0 AND mcp_token_key IS NULL')
     for row in rows:
         if verify_secret(token, row['mcp_token_hash']):
             return {'id': row['id'], 'email': row['email']}

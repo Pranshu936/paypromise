@@ -4,6 +4,15 @@ from domain import (utc_now, stamp, ist_date, parse_date, parse_rupees, default_
                     start_invoice, owner_action, client_reply, days_late)
 
 
+MAX_TEXT_LENGTHS = {
+    'client_name': 200,
+    'client_email': 320,
+    'client_phone': 40,
+    'number': 100,
+    'description': 5000,
+}
+
+
 def new_id():
     return str(uuid4())
 
@@ -88,10 +97,28 @@ class InvoiceStore:
     async def list(self, now=None):
         now = now or utc_now()
         scope, scope_args = self._scope('i')
-        rows = await self.db.all('SELECT i.id FROM invoices i WHERE 1=1' + scope + ' ORDER BY created_at DESC', scope_args)
+        rows = await self.db.all('SELECT i.* FROM invoices i WHERE 1=1' + scope + ' ORDER BY created_at DESC', scope_args)
+        if not rows:
+            return []
+        ids = [row['id'] for row in rows]
+        placeholders = ','.join('?' for _ in ids)
+        fscope, fargs = self._scope('f')
+        escope, eargs = self._scope('e')
+        followups = await self.db.all('SELECT f.* FROM followups f WHERE f.invoice_id IN (' + placeholders + ')' + fscope + ' ORDER BY offset_days,id', tuple(ids) + fargs)
+        events = await self.db.all('SELECT e.invoice_id,e.actor,e.note,e.created_at FROM events e WHERE e.invoice_id IN (' + placeholders + ')' + escope + ' ORDER BY created_at,id', tuple(ids) + eargs)
+        followups_by_invoice = {invoice_id: [] for invoice_id in ids}
+        events_by_invoice = {invoice_id: [] for invoice_id in ids}
+        for followup in followups:
+            followups_by_invoice[followup['invoice_id']].append(followup)
+        for event in events:
+            invoice_id = event.pop('invoice_id')
+            events_by_invoice[invoice_id].append(event)
         result = []
         for row in rows:
-            invoice = await self.get(row['id'])
+            invoice = dict(row)
+            invoice['paused'] = bool(invoice['paused'])
+            invoice['followups'] = followups_by_invoice[invoice['id']]
+            invoice['events'] = events_by_invoice[invoice['id']]
             invoice['days_late'] = days_late(invoice, now)
             result.append(invoice)
         return result
@@ -101,9 +128,20 @@ class InvoiceStore:
         if not isinstance(steps, list) or not 1 <= len(steps) <= 20:
             raise ValueError('Add between 1 and 20 reminders.')
         for step in steps:
+            if not isinstance(step, dict):
+                raise ValueError('Each reminder must be an object.')
             offset = step.get('offset_days')
-            if type(offset) is not int or abs(offset) > 365 or not str(step.get('subject', '')).strip() or not str(step.get('body', '')).strip():
+            subject = str(step.get('subject', '')).strip()
+            body = str(step.get('body', '')).strip()
+            if type(offset) is not int or abs(offset) > 365 or not subject or not body or len(subject) > 200 or len(body) > 10000:
                 raise ValueError('Each reminder needs a day offset, subject and body.')
+
+    @staticmethod
+    def _validate_text_fields(data):
+        for field, limit in MAX_TEXT_LENGTHS.items():
+            value = data.get(field, '') or ''
+            if len(str(value)) > limit:
+                raise ValueError(f'{field.replace("_", " ").capitalize()} is too long.')
 
     def step_insert(self, invoice_id, step):
         return self._owned('followups', 'id,invoice_id,offset_days,subject,body,state',
@@ -114,6 +152,7 @@ class InvoiceStore:
         name = str(data.get('client_name', '')).strip()
         if not name:
             raise ValueError('Provide the client name.')
+        self._validate_text_fields(data)
         due = parse_date(data.get('due_date'))
         issue = parse_date(data.get('issue_date') or ist_date(now).isoformat())
         if issue > due:
@@ -151,6 +190,7 @@ class InvoiceStore:
         invoice = await self.get(invoice_id)
         if invoice['status'] in ('paid', 'cancelled'):
             raise ValueError('Closed invoices cannot be edited.')
+        self._validate_text_fields(data)
         issue, due = parse_date(data.get('issue_date')), parse_date(data.get('due_date'))
         if not data.get('number', '').strip() or not data.get('client_name', '').strip() or issue > due:
             raise ValueError('Enter an invoice number, client name and valid dates.')

@@ -131,6 +131,7 @@ npx wrangler secret put REPLY_TO_EMAIL
 npx wrangler secret put BUSINESS_NAME
 npx wrangler secret put PUBLIC_BASE_URL
 npx wrangler secret put UPI_ID
+npx wrangler secret put QR_PROVIDER_URL  # optional; defaults to QuickChart
 ```
 
 | Name | Required | Example | Purpose |
@@ -177,6 +178,7 @@ The current migration sequence is:
 | `0001_business.sql` | Invoices, follow-ups, events, and business settings |
 | `0002_security.sql` | Accounts, sessions, rate limits, and account IDs |
 | `0003_backfill_scoped_rows.sql` | Backfills legacy follow-ups/events from their invoice account |
+| `0004_delivery_and_token_indexes.sql` | Adds reminder retry state and efficient MCP token lookup |
 
 ## Claude integration
 
@@ -399,6 +401,8 @@ The Worker has a `*/15 * * * *` Cron Trigger. The scheduled handler:
 - Login creates expiring secure sessions.
 - Dashboard mutations require CSRF verification.
 - Login and MCP requests are rate-limited.
+- Public client mutations are rate-limited per IP and invoice.
+- Failed reminders return to the queue with exponential backoff.
 - Owner reads and writes require `account_id` scope.
 - Public invoice links are unguessable UUID capabilities and should only be sent to the intended client.
 - Client events written through public links are assigned to the invoice’s owning account.
@@ -412,7 +416,8 @@ paypromise/
 ├── migrations/
 │   ├── 0001_business.sql          # Core invoice tables
 │   ├── 0002_security.sql          # Accounts, sessions, rate limits, account IDs
-│   └── 0003_backfill_scoped_rows.sql
+│   ├── 0003_backfill_scoped_rows.sql
+│   └── 0004_delivery_and_token_indexes.sql
 ├── python_tests/
 │   └── test_workflow.py           # Workflow, security, MCP, UI, and isolation tests
 ├── scripts/

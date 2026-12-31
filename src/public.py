@@ -27,8 +27,8 @@ def _attr(value):
     return escape(str(value), quote=True)
 
 
-def _qr_url(uri):
-    return 'https://quickchart.io/qr?size=240&text=' + quote(uri, safe='')
+def _qr_url(uri, provider='https://quickchart.io/qr'):
+    return provider.rstrip('/') + '?size=240&text=' + quote(uri, safe='')
 
 
 def invoice_page(invoice, settings, message=''):
@@ -59,7 +59,7 @@ def invoice_page(invoice, settings, message=''):
     if uri:
         body.extend([
             f'<p>Scan the QR code with your UPI app to pay { _text(settings["upi_id"]) }.</p>',
-            f'<div class="qr-frame"><img alt="UPI payment QR code" src="{_attr(_qr_url(uri))}" width="220" height="220"></div>',
+            f'<div class="qr-frame"><img alt="UPI payment QR code" src="{_attr(_qr_url(uri, settings.get("qr_provider_url") or "https://quickchart.io/qr"))}" width="220" height="220"></div>',
             f'<p class="upi-code">{_text(uri)}</p>',
         ])
     else:
